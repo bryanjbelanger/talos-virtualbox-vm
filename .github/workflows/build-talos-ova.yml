@@ -8,10 +8,12 @@
 # its target already tagged exits early. `workflow_dispatch` gives a manual
 # escape hatch (pin a version, or force a rebuild) for one-offs.
 #
-# WHERE THE WORK RUNS: runs-on: arc-runner-set — the Actions Runner Controller
-# scale set on our local k8s cluster, same as every other workflow in this org.
-# Talos ships no VirtualBox appliance, so scripts/build-talos-ova.sh converts the
-# bare-metal raw image to a stream-optimized VMDK and wraps it in an OVF.
+# WHERE THE WORK RUNS: a self-hosted runner on the Mac (runs-on: [self-hosted,
+# macOS]). The build needs the real VirtualBox toolchain (VBoxManage) to export a
+# valid OVA, which the k8s ARC pods cannot provide (no VirtualBox, no nested
+# virt). Running on the Mac also lands the OVA straight into vms/ in this working
+# copy. scripts/build-talos-ova.sh imports the bare-metal raw image as a VDI,
+# wraps it in a throwaway VM, and lets VBoxManage export the OVA.
 #
 # WHERE THE ARTIFACT GOES (for now): the OVA is dropped into vms/ (gitignored,
 # never committed) and uploaded as a workflow artifact so it is retrievable from
@@ -53,7 +55,7 @@ concurrency:
 jobs:
   resolve:
     name: Resolve target version
-    runs-on: arc-runner-set
+    runs-on: [self-hosted, macOS]
     outputs:
       version: ${{ steps.pick.outputs.version }}
       schematic: ${{ steps.pick.outputs.schematic }}
@@ -113,7 +115,7 @@ jobs:
     name: Build OVA for ${{ needs.resolve.outputs.version }}
     needs: resolve
     if: ${{ needs.resolve.outputs.skip != 'true' }}
-    runs-on: arc-runner-set
+    runs-on: [self-hosted, macOS]
     timeout-minutes: 45
     # Elevated only here, to push the idempotency tag back to the repo.
     permissions:
@@ -121,16 +123,33 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # Self-hosted runner: keep previously built OVAs in vms/ across runs
+          # instead of git-cleaning them (they are gitignored, so a default clean
+          # checkout would wipe them). The current build is written after
+          # checkout regardless.
+          clean: false
 
-      - name: Install build tools
+      - name: Verify build tooling
+        # The Mac runner is not ephemeral, so tools are installed once, not per
+        # run. VBoxManage ships with the VirtualBox app and cannot be apt/brew
+        # installed non-interactively, so fail with guidance rather than guessing.
         run: |
           set -euo pipefail
-          SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
-          $SUDO apt-get update
-          # qemu-utils -> qemu-img; xz-utils -> xz; the rest are usually present
-          # but pinned here so the job does not depend on the base image.
-          $SUDO apt-get install -y --no-install-recommends \
-            qemu-utils xz-utils curl tar ca-certificates python3
+          missing=0
+          for tool in VBoxManage xz curl; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "ok: $tool -> $(command -v "$tool")"
+            else
+              echo "::error::missing required tool: $tool"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Install VirtualBox (provides VBoxManage) and 'brew install xz' on the runner host."
+            exit 1
+          fi
+          VBoxManage --version
 
       - name: Build the OVA
         env:
