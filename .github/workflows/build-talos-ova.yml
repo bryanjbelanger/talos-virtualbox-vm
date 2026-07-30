@@ -3,10 +3,10 @@
 # WHY A CRON POLL: GitHub Actions can only trigger on events in THIS repo, so it
 # cannot subscribe to releases of siderolabs/talos directly. The standard
 # pattern is to poll upstream on a schedule and act when the latest release is
-# one we have not built yet. The build is idempotent: each version we ship is
-# recorded as a lightweight git tag (talos-vbox/<version>), and a run that finds
-# its target already tagged exits early. `workflow_dispatch` gives a manual
-# escape hatch (pin a version, or force a rebuild) for one-offs.
+# one we have not built yet. The build is idempotent: each version we ship
+# becomes a GitHub Release tagged <version>, and a run that finds its target tag
+# already present exits early. `workflow_dispatch` gives a manual escape hatch
+# (pin a version, or force a rebuild) for one-offs.
 #
 # WHERE THE WORK RUNS: a self-hosted runner on the Mac (runs-on: [self-hosted,
 # macOS]). The build needs the real VirtualBox toolchain (VBoxManage) to export a
@@ -15,10 +15,10 @@
 # copy. scripts/build-talos-ova.sh imports the bare-metal raw image as a VDI,
 # wraps it in a throwaway VM, and lets VBoxManage export the OVA.
 #
-# WHERE THE ARTIFACT GOES (for now): the OVA is dropped into vms/ (gitignored,
-# never committed) and uploaded as a workflow artifact so it is retrievable from
-# the run. Swapping the upload step for a push to an object store / OCI registry
-# / GitHub Release asset is the intended "real deploy" later.
+# WHERE THE ARTIFACT GOES: the OVA is published as a GitHub Release asset on this
+# (public) repo — a permanent, anonymous, stable download URL, listed under
+# Releases. The build also leaves the OVA in vms/ on the runner (gitignored,
+# never committed).
 name: Build Talos OVA
 
 on:
@@ -90,10 +90,11 @@ jobs:
 
           SCHEMATIC="${IN_SCHEMATIC:-376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba}"
 
+          # A published Release creates a tag named <version> (e.g. v1.13.7);
+          # its presence means this version was already built and released.
           SKIP=false
-          TAG="talos-vbox/${VERSION}"
-          if [ "${FORCE}" != "true" ] && git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists — ${VERSION} was already built. Skipping."
+          if [ "${FORCE}" != "true" ] && git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "Tag ${VERSION} already exists — already built and released. Skipping."
             SKIP=true
           fi
 
@@ -117,7 +118,7 @@ jobs:
     if: ${{ needs.resolve.outputs.skip != 'true' }}
     runs-on: [self-hosted, macOS]
     timeout-minutes: 45
-    # Elevated only here, to push the idempotency tag back to the repo.
+    # Elevated only here, to create the Release (and its tag) on the repo.
     permissions:
       contents: write
     steps:
@@ -160,39 +161,44 @@ jobs:
           ./scripts/build-talos-ova.sh "${VERSION}" "${SCHEMATIC}" vms
           ls -lh vms/
 
-      - name: Upload OVA artifact
-        uses: actions/upload-artifact@v7.0.1
-        with:
-          name: talos-${{ needs.resolve.outputs.version }}-amd64-ova
-          path: vms/talos-${{ needs.resolve.outputs.version }}-amd64.ova
-          retention-days: 90
-          if-no-files-found: error
-
-      # Record that this version is built so future polls skip it. A tag (not a
-      # commit) keeps the history clean and needs nothing tracked in git.
-      - name: Tag the built version
+      # Publish the OVA as a Release asset: a permanent, anonymous (public repo),
+      # stable URL listed under Releases. Creating the Release also creates the
+      # <version> tag, which is what the resolve job checks for idempotency — so
+      # this one step both delivers the artifact and records "done".
+      #
+      # On a forced rebuild (force=true) the Release already exists, so upload the
+      # asset with --clobber instead of trying to recreate it.
+      - name: Publish GitHub Release
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          TAG="talos-vbox/${VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already present (race) — nothing to push."
+          OVA="vms/talos-${VERSION}-amd64.ova"
+          test -f "$OVA" || { echo "::error::$OVA not found"; exit 1; }
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} exists — updating asset (forced rebuild)"
+            gh release upload "${VERSION}" "$OVA" --clobber
           else
-            git tag -a "${TAG}" -m "Talos VirtualBox OVA ${VERSION} (run ${GITHUB_RUN_ID})"
-            git push origin "refs/tags/${TAG}"
+            # printf keeps the notes on single YAML lines so the block's
+            # indentation never leaks into the rendered Markdown.
+            NOTES="$(printf 'Importable VirtualBox appliance built from Talos Linux %s (stock Image Factory schematic, amd64).\n\nImport with `VBoxManage import talos-%s-amd64.ova` or **File -> Import Appliance...**. Boots Talos in maintenance mode; apply your machine config with `talosctl`.' "$VERSION" "$VERSION")"
+            gh release create "${VERSION}" "$OVA" \
+              --title "Talos ${VERSION} — VirtualBox OVA" \
+              --notes "$NOTES" \
+              --latest
           fi
 
       - name: Summary
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
           {
-            echo "### Built Talos OVA"
+            echo "### Published Talos OVA"
             echo ""
             echo "- version: \`${VERSION}\`"
-            echo "- artifact: \`talos-${VERSION}-amd64-ova\` (download from this run)"
+            echo "- release: https://github.com/${REPO}/releases/tag/${VERSION}"
+            echo "- download: https://github.com/${REPO}/releases/download/${VERSION}/talos-${VERSION}-amd64.ova"
             echo "- import: \`VBoxManage import talos-${VERSION}-amd64.ova\`"
           } >> "$GITHUB_STEP_SUMMARY"

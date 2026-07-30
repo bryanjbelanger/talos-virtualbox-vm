@@ -11,8 +11,9 @@ the directory always exists for a build to drop its output into.
 - **CI (the real path):** `.github/workflows/build-talos-ova.yml` polls
   `siderolabs/talos` for new releases and, on the self-hosted macOS runner,
   builds an importable OVA per Talos version with `VBoxManage export`. On the
-  runner Mac the OVA lands right here in this directory; it is also uploaded as a
-  workflow artifact named `talos-<version>-amd64-ova`.
+  runner Mac the OVA lands right here in this directory; it is also published as a
+  [GitHub Release](https://github.com/bryanjbelanger/talos-virtualbox-vm/releases)
+  asset (the permanent, public download).
 - **Locally:** run the build yourself and it lands here directly:
 
   ```bash

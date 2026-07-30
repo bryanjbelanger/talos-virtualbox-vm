@@ -14,17 +14,26 @@ and:
    Image Factory,
 2. imports it as a VDI, wraps it in a throwaway VM, and lets `VBoxManage export`
    produce a real OVA ([`scripts/build-talos-ova.sh`](scripts/build-talos-ova.sh)),
-3. drops the `.ova` into [`vms/`](vms/) (gitignored) — on the runner Mac this is
-   literally this working copy — and uploads it as a workflow artifact,
-4. tags the repo `talos-vbox/<version>` so the next poll skips it.
+3. publishes the `.ova` as a **GitHub Release** asset — a permanent, public,
+   stable download URL — and leaves a copy in [`vms/`](vms/) on the runner,
+4. the Release's `<version>` tag makes the next poll skip that version.
 
 Manual runs: **Actions → Build Talos OVA → Run workflow**, optionally pinning a
 `version` or setting `force=true` to rebuild.
 
-## Using an image
+## Download a prebuilt image
+
+Grab any version from the [Releases page](https://github.com/bryanjbelanger/talos-virtualbox-vm/releases).
+The download URL is stable, e.g.:
+
+```
+https://github.com/bryanjbelanger/talos-virtualbox-vm/releases/download/v1.13.7/talos-v1.13.7-amd64.ova
+```
+
+Then import:
 
 ```bash
-VBoxManage import vms/talos-v1.10.6-amd64.ova
+VBoxManage import talos-v1.13.7-amd64.ova
 ```
 
 or **File → Import Appliance…** in the VirtualBox GUI.
@@ -45,9 +54,9 @@ Needs `curl`, `xz`, and `VBoxManage` (the VirtualBox app) on PATH.
 - VirtualBox (for `VBoxManage`) and `xz` must be present on the runner host.
   VirtualBox exporting an OVA needs no nested virtualization — it never boots the
   VM — so a plain Intel Mac works.
-- "For now" the OVA is delivered as a workflow artifact **and** left in `vms/` on
-  the runner. The upload step is the seam to swap for a real deploy (object
-  store, OCI registry, or GitHub Release asset) later.
+- Each build is published as a **GitHub Release** asset (permanent, public,
+  stable URL) and also left in `vms/` on the runner. Idempotency is the Release's
+  `<version>` tag: once a version is released, the daily poll skips it.
 
 ## Why not the k8s cluster / Packer
 
