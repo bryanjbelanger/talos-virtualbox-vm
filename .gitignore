@@ -1,0 +1,9 @@
+# Built VM images live here but are never committed — they are large binary
+# blobs rebuilt on demand by .github/workflows/build-talos-ova.yml. The
+# directory itself stays in the repo (vms/README.md is tracked) so local
+# builds have somewhere to land.
+vms/*
+!vms/README.md
+
+# macOS noise
+.DS_Store

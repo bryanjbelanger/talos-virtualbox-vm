@@ -1,0 +1,179 @@
+# Build an importable VirtualBox OVA whenever a new Talos Linux release ships.
+#
+# WHY A CRON POLL: GitHub Actions can only trigger on events in THIS repo, so it
+# cannot subscribe to releases of siderolabs/talos directly. The standard
+# pattern is to poll upstream on a schedule and act when the latest release is
+# one we have not built yet. The build is idempotent: each version we ship is
+# recorded as a lightweight git tag (talos-vbox/<version>), and a run that finds
+# its target already tagged exits early. `workflow_dispatch` gives a manual
+# escape hatch (pin a version, or force a rebuild) for one-offs.
+#
+# WHERE THE WORK RUNS: runs-on: arc-runner-set — the Actions Runner Controller
+# scale set on our local k8s cluster, same as every other workflow in this org.
+# Talos ships no VirtualBox appliance, so scripts/build-talos-ova.sh converts the
+# bare-metal raw image to a stream-optimized VMDK and wraps it in an OVF.
+#
+# WHERE THE ARTIFACT GOES (for now): the OVA is dropped into vms/ (gitignored,
+# never committed) and uploaded as a workflow artifact so it is retrievable from
+# the run. Swapping the upload step for a push to an object store / OCI registry
+# / GitHub Release asset is the intended "real deploy" later.
+name: Build Talos OVA
+
+on:
+  schedule:
+    # Daily at 06:00 UTC. Talos releases are infrequent; this just needs to
+    # notice a new one within a day.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Talos version to build (e.g. v1.10.6). Blank = latest upstream release."
+        required: false
+        default: ""
+      schematic:
+        description: "Image Factory schematic id (blank = stock, no extensions)."
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if this version was already built."
+        required: false
+        default: "false"
+
+# Read-only by default; the build job elevates to contents: write only to push
+# the idempotency tag.
+permissions:
+  contents: read
+
+# One build at a time. A daily poll and a manual dispatch must not race to tag
+# and upload the same version.
+concurrency:
+  group: build-talos-ova
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve target version
+    runs-on: arc-runner-set
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      schematic: ${{ steps.pick.outputs.schematic }}
+      skip: ${{ steps.pick.outputs.skip }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # need existing tags to test idempotency
+
+      - name: Pick version and decide whether to build
+        id: pick
+        env:
+          # Authenticated call raises the GitHub API rate limit for the poll.
+          GH_TOKEN: ${{ github.token }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_SCHEMATIC: ${{ inputs.schematic }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${IN_VERSION}"
+          if [ -z "${VERSION}" ]; then
+            echo "No version given — querying latest siderolabs/talos release"
+            VERSION="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/siderolabs/talos/releases/latest \
+              | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')"
+          fi
+          echo "Target Talos version: ${VERSION}"
+
+          SCHEMATIC="${IN_SCHEMATIC:-376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba}"
+
+          SKIP=false
+          TAG="talos-vbox/${VERSION}"
+          if [ "${FORCE}" != "true" ] && git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists — ${VERSION} was already built. Skipping."
+            SKIP=true
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "schematic=${SCHEMATIC}"
+            echo "skip=${SKIP}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Resolve"
+            echo ""
+            echo "- target version: \`${VERSION}\`"
+            echo "- schematic: \`${SCHEMATIC}\`"
+            echo "- already built: \`${SKIP}\` (force=\`${FORCE}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build OVA for ${{ needs.resolve.outputs.version }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.skip != 'true' }}
+    runs-on: arc-runner-set
+    timeout-minutes: 45
+    # Elevated only here, to push the idempotency tag back to the repo.
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          $SUDO apt-get update
+          # qemu-utils -> qemu-img; xz-utils -> xz; the rest are usually present
+          # but pinned here so the job does not depend on the base image.
+          $SUDO apt-get install -y --no-install-recommends \
+            qemu-utils xz-utils curl tar ca-certificates python3
+
+      - name: Build the OVA
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SCHEMATIC: ${{ needs.resolve.outputs.schematic }}
+        run: |
+          set -euo pipefail
+          ./scripts/build-talos-ova.sh "${VERSION}" "${SCHEMATIC}" vms
+          ls -lh vms/
+
+      - name: Upload OVA artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: talos-${{ needs.resolve.outputs.version }}-amd64-ova
+          path: vms/talos-${{ needs.resolve.outputs.version }}-amd64.ova
+          retention-days: 90
+          if-no-files-found: error
+
+      # Record that this version is built so future polls skip it. A tag (not a
+      # commit) keeps the history clean and needs nothing tracked in git.
+      - name: Tag the built version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="talos-vbox/${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already present (race) — nothing to push."
+          else
+            git tag -a "${TAG}" -m "Talos VirtualBox OVA ${VERSION} (run ${GITHUB_RUN_ID})"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Summary
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          {
+            echo "### Built Talos OVA"
+            echo ""
+            echo "- version: \`${VERSION}\`"
+            echo "- artifact: \`talos-${VERSION}-amd64-ova\` (download from this run)"
+            echo "- import: \`VBoxManage import talos-${VERSION}-amd64.ova\`"
+          } >> "$GITHUB_STEP_SUMMARY"
