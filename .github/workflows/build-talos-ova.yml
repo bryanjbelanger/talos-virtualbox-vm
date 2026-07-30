@@ -170,10 +170,20 @@ jobs:
       # asset with --clobber instead of trying to recreate it.
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
+          # Auth via the runner host's own `gh` login, NOT the Actions
+          # GITHUB_TOKEN. The build can run ~30-40 min (multi-GB convert +
+          # export); the per-job token does not reliably survive that here, and
+          # `gh` 401'd with it. The host login (repo scope) is long-lived and
+          # proven on this self-hosted Mac. If this fails, run `gh auth login` as
+          # the runner user, and run the runner in that user's session so it can
+          # reach the login keychain (not a locked system-service keychain).
+          if ! gh auth status >/dev/null 2>&1; then
+            echo "::error::gh is not authenticated on the runner host. Run 'gh auth login' as the runner user."
+            exit 1
+          fi
           OVA="vms/talos-${VERSION}-amd64.ova"
           test -f "$OVA" || { echo "::error::$OVA not found"; exit 1; }
           if gh release view "${VERSION}" >/dev/null 2>&1; then
